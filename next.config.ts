@@ -14,7 +14,12 @@ interface CustomWebpackConfig extends WebpackConfig {
 }
 
 const nextConfig: NextConfig = {
-  /* config options here */
+  // The deployed commit, inlined at build time so server code can stamp it on
+  // follow-along recordings on either host: Netlify sets COMMIT_REF and Vercel
+  // VERCEL_GIT_COMMIT_SHA during builds, but neither is promised at runtime.
+  env: {
+    BUILD_COMMIT: process.env.COMMIT_REF ?? process.env.VERCEL_GIT_COMMIT_SHA ?? "",
+  },
   redirects: async () => [
     // Hamza Al Kufi redirects
     {

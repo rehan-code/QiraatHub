@@ -136,7 +136,7 @@ export async function POST(request: NextRequest) {
       };
       if (kind === "manifest") {
         stamped.userAgent = (request.headers.get("user-agent") ?? "").slice(0, MAX_USER_AGENT);
-        stamped.commit = process.env.VERCEL_GIT_COMMIT_SHA ?? null;
+        stamped.commit = process.env.BUILD_COMMIT || null;
       }
       part = { kind };
       payload = JSON.stringify(stamped, null, 2);

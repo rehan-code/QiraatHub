@@ -70,8 +70,11 @@ private storage. To turn it on:
    with public access **disabled**. Do not reuse the audio-library bucket: it is
    publicly readable.
 2. Create an R2 API token with **Object Read & Write** scoped to that bucket only.
-3. Set these in Vercel (all environments that should record), then redeploy.
-   `R2_ENDPOINT` is already set and is shared.
+3. Set these where production runs, then redeploy: Netlify site `qiraathub-net`
+   (Site configuration > Environment variables). Their scope must include
+   **Functions**, which the default "all scopes" does. If the Vercel project
+   should record too, set them there as well. `R2_ENDPOINT` is already set and
+   is shared.
 
 ```
 R2_RECORDINGS_BUCKET_NAME
