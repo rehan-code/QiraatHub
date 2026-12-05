@@ -1,7 +1,8 @@
 /**
  * Thin wrapper around the Web Speech API for continuous Arabic recitation
- * capture. Chrome/Edge/Safari expose it (mostly as webkitSpeechRecognition);
- * Firefox does not.
+ * capture. Chrome/Edge/Safari expose it (mostly as webkitSpeechRecognition)
+ * backed by a remote service. Firefox 160+ (and forks like Zen) expose it
+ * with on-device models only; see prepareRecognition() for what that needs.
  *
  * Browsers silently end continuous sessions (silence timeouts, ~60s caps,
  * iOS quirks), so the wrapper auto-restarts while active and carries the
@@ -33,6 +34,8 @@ export interface SpeechRecognitionLike {
   continuous: boolean;
   interimResults: boolean;
   maxAlternatives: number;
+  /** Spec'd on newer engines; absent on Safari and older Chromium. */
+  processLocally?: boolean;
   onresult: ((e: SpeechRecognitionEventLike) => void) | null;
   onerror: ((e: SpeechRecognitionErrorEventLike) => void) | null;
   onend: (() => void) | null;
@@ -42,7 +45,30 @@ export interface SpeechRecognitionLike {
   stop(): void;
   abort(): void;
 }
-type SpeechRecognitionCtor = new () => SpeechRecognitionLike;
+type SpeechAvailability =
+  | "unavailable"
+  | "downloadable"
+  | "downloading"
+  | "available";
+interface SpeechRecognitionOptionsLike {
+  langs: string[];
+  processLocally?: boolean;
+}
+interface SpeechRecognitionCtor {
+  new (): SpeechRecognitionLike;
+  /** Static availability probe (Chromium 139+, Firefox 160+). */
+  available?: (
+    options: SpeechRecognitionOptionsLike
+  ) => Promise<SpeechAvailability>;
+  /** Installs on-device language packs; needs transient user activation. */
+  install?: (options: SpeechRecognitionOptionsLike) => Promise<boolean>;
+}
+
+/** Recitations are recognized as Arabic. */
+export const RECITATION_LANG = "ar-SA";
+
+export const LANGUAGE_UNAVAILABLE_MESSAGE =
+  "Arabic speech recognition isn't available in this browser. Check it isn't turned off in the browser's AI settings, or try Chrome, Edge or Safari.";
 
 declare global {
   interface Window {
@@ -78,9 +104,9 @@ function speechServiceMessage(): string {
     return "You appear to be offline. Speech recognition needs a connection — reconnect and try again.";
   }
   if (isUnbrandedChromium()) {
-    return "This browser has no speech recognition service. Arc, Brave and similar Chromium browsers ship without it — open the Quran page in Chrome, Edge or Safari to follow along.";
+    return "This browser has no speech recognition service. Arc, Brave and similar Chromium browsers ship without it — open the Quran page in Chrome, Edge, Safari or Firefox to follow along.";
   }
-  return "The speech recognition service is unreachable. Check your connection, or try Chrome, Edge or Safari.";
+  return "The speech recognition service is unreachable. Check your connection, or try Chrome, Edge, Safari or Firefox.";
 }
 
 function getCtor(): SpeechRecognitionCtor | null {
@@ -93,8 +119,65 @@ function getCtor(): SpeechRecognitionCtor | null {
   );
 }
 
-export function isSpeechRecognitionSupported(): boolean {
-  return getCtor() !== null;
+export type RecognitionSetup =
+  | { ok: true; processLocally: boolean }
+  | {
+      ok: false;
+      reason:
+        | "unsupported"
+        | "language-unavailable"
+        | "install-declined"
+        | "needs-gesture";
+    };
+
+/**
+ * Works out how recognition can run for `lang` before a session starts.
+ *
+ * Firefox has no remote service: unless `processLocally` is set and the
+ * on-device model is installed, start() neither captures audio nor fires any
+ * event, so the microphone prompt never appears. When on-device recognition
+ * is the only route this installs the model, which shows the browser's own
+ * download prompt. install() needs transient user activation, so call this
+ * straight from the click that starts follow-along.
+ *
+ * Engines without the availability API (Safari, older Chromium) and engines
+ * with a remote service for `lang` keep the plain start() flow.
+ */
+export async function prepareRecognition(
+  lang = RECITATION_LANG
+): Promise<RecognitionSetup> {
+  const Ctor = getCtor();
+  if (!Ctor) return { ok: false, reason: "unsupported" };
+  if (typeof Ctor.available !== "function") {
+    return { ok: true, processLocally: false };
+  }
+
+  const langs = [lang];
+  let local: SpeechAvailability;
+  try {
+    const remote = await Ctor.available({ langs, processLocally: false });
+    if (remote === "available") return { ok: true, processLocally: false };
+    local = await Ctor.available({ langs, processLocally: true });
+  } catch {
+    // A partial implementation of the probe: let start() report problems.
+    return { ok: true, processLocally: false };
+  }
+
+  if (local === "available") return { ok: true, processLocally: true };
+  if (local === "unavailable" || typeof Ctor.install !== "function") {
+    return { ok: false, reason: "language-unavailable" };
+  }
+  try {
+    const installed = await Ctor.install({ langs, processLocally: true });
+    return installed
+      ? { ok: true, processLocally: true }
+      : { ok: false, reason: "install-declined" };
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "NotAllowedError") {
+      return { ok: false, reason: "needs-gesture" };
+    }
+    return { ok: false, reason: "install-declined" };
+  }
 }
 
 export type MicPermissionState = "granted" | "denied" | "prompt" | "unknown";
@@ -149,9 +232,15 @@ const RESTART_DELAY_MS = 250;
 const MAX_SILENT_RESTARTS = 6; // consecutive restarts with no results
 const MAX_NETWORK_ERRORS = 3; // consecutive speech-service failures
 
+export interface SpeechSessionOptions {
+  lang?: string;
+  /** From prepareRecognition(): run on the installed on-device model. */
+  processLocally?: boolean;
+}
+
 export function createSpeechSession(
   cb: SpeechSessionCallbacks,
-  lang = "ar-SA"
+  { lang = RECITATION_LANG, processLocally = false }: SpeechSessionOptions = {}
 ): SpeechSession | null {
   const Ctor = getCtor();
   if (!Ctor) return null;
@@ -190,6 +279,7 @@ export function createSpeechSession(
     rec.continuous = true;
     rec.interimResults = true;
     rec.maxAlternatives = 1;
+    if (processLocally) rec.processLocally = true;
     instanceFinal = "";
     gotResultsThisInstance = false;
     cb.onDiagnostic?.("start");
@@ -235,6 +325,9 @@ export function createSpeechSession(
           // A browser without a working speech service fails this way on
           // every attempt, so a short run of them is diagnostic, not a blip.
           if (++networkErrors >= MAX_NETWORK_ERRORS) fail(speechServiceMessage());
+          break;
+        case "language-not-supported":
+          fail(LANGUAGE_UNAVAILABLE_MESSAGE);
           break;
         default:
           // no-speech / aborted: onend fires next and the session restarts.

@@ -134,12 +134,19 @@ function parseQuranNotes(html: string): ParsedNote[] {
   return notes;
 }
 
+/**
+ * The surah-name font draws the name as a `liga` substitution of the literal
+ * text "surah019"; its individual letters are blank zero-width glyphs. WebKit
+ * only forms ligatures within a single text node, so the name must be one
+ * interpolation — `surah{n}` would emit two nodes and render as nothing in
+ * Safari.
+ */
 function SurahHeader({ surahNumber }: { surahNumber: number }) {
   return (
     <div className="surah-name">
       <div className="quran-icon surah-header text-center flex justify-center">header</div>
       <div className="surah-icon text-center flex justify-center">
-        <span className="surah-name-v4 me-2">surah{surahNumber.toString().padStart(3, "0")}</span>
+        <span className="surah-name-v4 me-2">{`surah${surahNumber.toString().padStart(3, "0")}`}</span>
         <span className="surah-name-v4">surah-icon</span>
       </div>
     </div>
@@ -433,6 +440,8 @@ export default function QuranReader() {
   const [recordingAvailable, setRecordingAvailable] = useState(false);
   const [recordingConsent, setRecordingConsent] = useState<RecordingConsent | null>(null);
   const [consentPromptOpen, setConsentPromptOpen] = useState(false);
+  // Dismissed without an answer: not asked again until the next visit.
+  const [consentPromptDismissed, setConsentPromptDismissed] = useState(false);
 
   useEffect(() => {
     setRecordingConsent(readRecordingConsent());
@@ -461,25 +470,44 @@ export default function QuranReader() {
     }
     // Start indexing now so the reader is ready by the time they answer.
     setListenRequested(true);
-    if (recordingAvailable && recordingConsent === null) {
+    if (recordingAvailable && recordingConsent === null && !consentPromptDismissed) {
       setConsentPromptOpen(true);
       return;
     }
     startListening({ record: recordingAvailable && recordingConsent === "granted" });
-  }, [listening, recordingAvailable, recordingConsent, startListening, stopListening]);
+  }, [
+    listening,
+    recordingAvailable,
+    recordingConsent,
+    consentPromptDismissed,
+    startListening,
+    stopListening,
+  ]);
 
-  /** Answer from the first-use prompt; follow-along starts either way. */
+  /**
+   * Answer from the first-use prompt; follow-along starts either way. Starting
+   * from the button click matters: Firefox's speech model download needs the
+   * click's user activation.
+   */
   const answerConsentPrompt = useCallback(
-    (choice: RecordingConsent | null) => {
+    (choice: RecordingConsent) => {
       setConsentPromptOpen(false);
-      if (choice) {
-        writeRecordingConsent(choice);
-        setRecordingConsent(choice);
-      }
+      writeRecordingConsent(choice);
+      setRecordingConsent(choice);
       startListening({ record: choice === "granted" });
     },
     [startListening]
   );
+
+  /**
+   * Escape or a click outside cancels: nothing starts (Escape grants no user
+   * activation, which Firefox's model download needs), and the next press of
+   * Follow along starts without asking again during this visit.
+   */
+  const dismissConsentPrompt = useCallback(() => {
+    setConsentPromptOpen(false);
+    setConsentPromptDismissed(true);
+  }, []);
 
   // Follow the reciter's page. displayPage leads the recited word by a few
   // words so the turn lands while they are finishing the page, not after.
@@ -898,8 +926,7 @@ export default function QuranReader() {
       <Dialog
         open={consentPromptOpen}
         onOpenChange={(open) => {
-          // Dismissed without answering: follow along, ask again next time.
-          if (!open) answerConsentPrompt(null);
+          if (!open) dismissConsentPrompt();
         }}
       >
         <DialogContent showCloseButton={false} className="sm:max-w-md">

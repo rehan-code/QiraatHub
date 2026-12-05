@@ -23,8 +23,10 @@ import {
 } from "./sessionRecorder";
 import {
   createSpeechSession,
-  isSpeechRecognitionSupported,
+  LANGUAGE_UNAVAILABLE_MESSAGE,
+  prepareRecognition,
   queryMicrophonePermission,
+  type RecognitionSetup,
   type SpeechSession,
 } from "./speech";
 
@@ -82,6 +84,21 @@ const IDLE: FollowerSnapshot = {
 const MIC_BLOCKED_MESSAGE =
   "Microphone access is blocked. Allow the microphone for this site (padlock icon in the address bar) and try again.";
 
+const UNSUPPORTED_MESSAGE =
+  "Speech recognition is not supported in this browser. Try a recent Chrome, Edge, Safari or Firefox.";
+
+const SETUP_FAILURE_MESSAGES: Record<
+  Extract<RecognitionSetup, { ok: false }>["reason"],
+  string
+> = {
+  unsupported: UNSUPPORTED_MESSAGE,
+  "language-unavailable": LANGUAGE_UNAVAILABLE_MESSAGE,
+  "install-declined":
+    "Follow along needs the browser's speech recognition model. Press Follow along again and allow the download.",
+  "needs-gesture":
+    "Press Follow along again to finish setting up speech recognition.",
+};
+
 function tailOf(finalText: string, interimText: string, words = 5): string {
   const all = `${finalText} ${interimText}`.trim().split(/\s+/);
   return all.slice(-words).join(" ");
@@ -108,6 +125,8 @@ export function useRecitationFollower(
   const stopReasonRef = useRef("ended");
   const contextRef = useRef(recordingContext);
   contextRef.current = recordingContext;
+  // Set by start() from prepareRecognition() before listening is enabled.
+  const processLocallyRef = useRef(false);
 
   const update = useCallback((next: FollowerSnapshot) => {
     const prev = snapshotRef.current;
@@ -143,94 +162,92 @@ export function useRecitationFollower(
     let prevFinal = "";
     let prevTrackKey = "";
 
-    const session = createSpeechSession({
-      onCaptureStart: () => {
-        recorder?.log({ type: "speech", event: "capture" });
-        const prev = snapshotRef.current;
-        if (prev.status === "listening" && !prev.micActive) {
-          update({ ...prev, micActive: true });
-        }
-      },
-      onDiagnostic: (event, detail) => {
-        recorder?.log({ type: "speech", event, detail });
-      },
-      onTranscript: (finalText, interimText) => {
-        if (recorder) {
-          let keep = 0;
-          const shared = Math.min(prevFinal.length, finalText.length);
-          while (keep < shared && prevFinal.charCodeAt(keep) === finalText.charCodeAt(keep)) {
-            keep++;
-          }
-          recorder.log({ type: "asr", keep, add: finalText.slice(keep), interim: interimText });
-          prevFinal = finalText;
-        }
-
-        const r = tracker.feed(finalText, interimText);
-        const tail = tailOf(finalText, interimText);
-        const locked = r.phase === "locked" && r.word && r.ayah ? r : null;
-        const displayPage = locked?.word ? followPage(index, locked.word) : null;
-
-        const trackKey = locked?.word ? String(locked.word.seq) : "searching";
-        if (recorder && trackKey !== prevTrackKey) {
-          prevTrackKey = trackKey;
-          recorder.log({
-            type: "track",
-            phase: locked ? "locked" : "searching",
-            surah: locked?.word?.surah ?? null,
-            ayah: locked?.word?.ayah ?? null,
-            seq: locked?.word?.seq ?? null,
-            page: locked?.word?.page ?? null,
-            displayPage,
-            wordId: locked?.word?.id ?? null,
-          });
-        }
-
-        const recording = recorderRef.current !== null;
-        if (locked?.word && locked.ayah) {
-          update({
-            status: "listening",
-            phase: "locked",
-            surah: locked.word.surah,
-            ayah: locked.word.ayah,
-            page: locked.word.page,
-            displayPage,
-            wordId: locked.word.id,
-            ayahStartId: locked.ayah.startId,
-            ayahEndId: locked.ayah.endId,
-            tail,
-            micActive: true,
-            recording,
-            error: null,
-          });
-        } else {
-          // keep the last locked position visible while re-searching
+    const session = createSpeechSession(
+      {
+        onCaptureStart: () => {
+          recorder?.log({ type: "speech", event: "capture" });
           const prev = snapshotRef.current;
-          update({
-            ...prev,
-            status: "listening",
-            phase: "searching",
-            tail,
-            micActive: true,
-            recording,
-            error: null,
-          });
-        }
+          if (prev.status === "listening" && !prev.micActive) {
+            update({ ...prev, micActive: true });
+          }
+        },
+        onDiagnostic: (event, detail) => {
+          recorder?.log({ type: "speech", event, detail });
+        },
+        onTranscript: (finalText, interimText) => {
+          if (recorder) {
+            let keep = 0;
+            const shared = Math.min(prevFinal.length, finalText.length);
+            while (keep < shared && prevFinal.charCodeAt(keep) === finalText.charCodeAt(keep)) {
+              keep++;
+            }
+            recorder.log({ type: "asr", keep, add: finalText.slice(keep), interim: interimText });
+            prevFinal = finalText;
+          }
+
+          const r = tracker.feed(finalText, interimText);
+          const tail = tailOf(finalText, interimText);
+          const locked = r.phase === "locked" && r.word && r.ayah ? r : null;
+          const displayPage = locked?.word ? followPage(index, locked.word) : null;
+
+          const trackKey = locked?.word ? String(locked.word.seq) : "searching";
+          if (recorder && trackKey !== prevTrackKey) {
+            prevTrackKey = trackKey;
+            recorder.log({
+              type: "track",
+              phase: locked ? "locked" : "searching",
+              surah: locked?.word?.surah ?? null,
+              ayah: locked?.word?.ayah ?? null,
+              seq: locked?.word?.seq ?? null,
+              page: locked?.word?.page ?? null,
+              displayPage,
+              wordId: locked?.word?.id ?? null,
+            });
+          }
+
+          const recording = recorderRef.current !== null;
+          if (locked?.word && locked.ayah) {
+            update({
+              status: "listening",
+              phase: "locked",
+              surah: locked.word.surah,
+              ayah: locked.word.ayah,
+              page: locked.word.page,
+              displayPage,
+              wordId: locked.word.id,
+              ayahStartId: locked.ayah.startId,
+              ayahEndId: locked.ayah.endId,
+              tail,
+              micActive: true,
+              recording,
+              error: null,
+            });
+          } else {
+            // keep the last locked position visible while re-searching
+            const prev = snapshotRef.current;
+            update({
+              ...prev,
+              status: "listening",
+              phase: "searching",
+              tail,
+              micActive: true,
+              recording,
+              error: null,
+            });
+          }
+        },
+        onFatalError: (message) => {
+          stopReasonRef.current = `speech-error: ${message}`;
+          setWantListening(false);
+          update({ ...IDLE, status: "error", error: message });
+        },
       },
-      onFatalError: (message) => {
-        stopReasonRef.current = `speech-error: ${message}`;
-        setWantListening(false);
-        update({ ...IDLE, status: "error", error: message });
-      },
-    });
+      { processLocally: processLocallyRef.current }
+    );
 
     if (!session) {
       setWantListening(false);
-      update({
-        ...IDLE,
-        status: "error",
-        error:
-          "Speech recognition is not supported in this browser. Try Chrome, Edge or Safari.",
-      });
+      update({ ...IDLE, status: "error", error: UNSUPPORTED_MESSAGE });
       return;
     }
 
@@ -254,28 +271,33 @@ export function useRecitationFollower(
 
   const start = useCallback((options: StartOptions) => {
     recordRequestedRef.current = options.record;
-    if (!isSpeechRecognitionSupported()) {
-      update({
-        ...IDLE,
-        status: "error",
-        error:
-          "Speech recognition is not supported in this browser. Try Chrome, Edge or Safari.",
-      });
-      return;
-    }
     update({ ...IDLE, status: "preparing" });
-    // Pre-check the mic permission so an already-denied state gets clear
-    // guidance immediately instead of a dead-looking session. "prompt" and
-    // "unknown" proceed — the recognizer itself asks the user.
     const token = ++startTokenRef.current;
-    void queryMicrophonePermission().then((perm) => {
+    void (async () => {
+      // Pre-check the mic permission so an already-denied state gets clear
+      // guidance immediately instead of a dead-looking session. "prompt" and
+      // "unknown" proceed: the recognizer itself asks the user. Checked before
+      // setup so a blocked mic never triggers a model download prompt.
+      const perm = await queryMicrophonePermission();
       if (token !== startTokenRef.current) return; // stopped meanwhile
       if (perm === "denied") {
         update({ ...IDLE, status: "error", error: MIC_BLOCKED_MESSAGE });
         return;
       }
+      // Still inside the click's transient activation, which install() needs.
+      const setup = await prepareRecognition();
+      if (token !== startTokenRef.current) return;
+      if (!setup.ok) {
+        update({
+          ...IDLE,
+          status: "error",
+          error: SETUP_FAILURE_MESSAGES[setup.reason],
+        });
+        return;
+      }
+      processLocallyRef.current = setup.processLocally;
       setWantListening(true);
-    });
+    })();
   }, [update]);
 
   const stop = useCallback(() => {
