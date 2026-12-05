@@ -570,14 +570,19 @@ section("page turn leads the recitation");
     `got ${followPage(hafs, lastOnPage)}`
   );
   check(
-    "lead words before the boundary already show page 3",
-    followPage(hafs, words[boundary - PAGE_TURN_LEAD_WORDS]) === 3,
-    `got ${followPage(hafs, words[boundary - PAGE_TURN_LEAD_WORDS])}`
+    "the page turns on the second-last word",
+    PAGE_TURN_LEAD_WORDS === 2,
+    `lead is ${PAGE_TURN_LEAD_WORDS}`
   );
   check(
-    "earlier in the page still shows page 2",
-    followPage(hafs, words[boundary - PAGE_TURN_LEAD_WORDS - 6]) === 2,
-    `got ${followPage(hafs, words[boundary - PAGE_TURN_LEAD_WORDS - 6])}`
+    "second-last word of page 2 shows page 3",
+    followPage(hafs, words[boundary - 2]) === 3,
+    `got ${followPage(hafs, words[boundary - 2])}`
+  );
+  check(
+    "third-last word of page 2 still shows page 2",
+    followPage(hafs, words[boundary - 3]) === 2,
+    `got ${followPage(hafs, words[boundary - 3])}`
   );
   check(
     "first word of page 3 shows page 3",

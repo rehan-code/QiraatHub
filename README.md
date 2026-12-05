@@ -23,9 +23,10 @@ its page, highlights it word-by-word and keeps scrolling with the reciter.
   recognizer orthography (`arabic.ts`), and a tracker locks onto and follows
   the recitation, tolerating recognition noise, isti'adha/basmallah, and the
   Quran's many repeated phrases (`engine.ts`).
-- The page turns `PAGE_TURN_LEAD_WORDS` words before the reciter reaches the
-  end of it (`followPage` in `indexer.ts`), so the next page is already under
-  the reader's eyes while they finish the last line instead of after it.
+- The page turns when the reciter reaches its second-last word
+  (`PAGE_TURN_LEAD_WORDS` and `followPage` in `indexer.ts`), so the next page
+  is already under the reader's eyes as they say the last word instead of
+  after it.
 - Staying with the reciter is mostly a matter of distrusting the recognizer.
   It replays and rewrites its own final transcript (restart boundaries,
   re-segmentation), so the tracker applies only the words that actually

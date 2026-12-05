@@ -42,8 +42,8 @@ export interface FollowerSnapshot {
   page: number | null;
   /**
    * Page the reader should be looking at: `page`, or the next one once the
-   * recitation is a few words from the end of it, so the turn lands before
-   * they run out of line rather than after.
+   * recitation reaches its second-last word, so the turn lands before they
+   * run out of line rather than after.
    */
   displayPage: number | null;
   /** Span id of the current word (word-level highlight + scroll target). */
