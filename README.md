@@ -6,9 +6,11 @@ The Quran reader (`/quran`) has a Tarteel-style follow-along mode: press the
 mic button, recite, and the reader detects the ayah being recited, jumps to
 its page, highlights it word-by-word and keeps scrolling with the reciter.
 
-- Speech capture uses the browser's Web Speech API (Chrome/Edge/Safari;
-  Arabic `ar-SA`). No audio leaves the app besides the browser's own speech
-  service.
+- Speech capture uses the browser's Web Speech API (Chrome/Edge/Safari, and
+  Firefox 160+ including forks like Zen; Arabic `ar-SA`). No audio leaves the
+  app besides the browser's own speech service. Firefox recognizes on-device
+  only, so the first press asks the browser to download its speech model
+  (`SpeechRecognition.install()`) before the microphone prompt appears.
 - Matching runs entirely client-side: the loaded mushaf data (per qiraat) is
   indexed word-by-word (`app/quran/recitation/indexer.ts`), speech is
   normalized to a diacritic-free skeleton that bridges Uthmani script and
