@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback, useMemo, memo } from "react";
+import { useEffect, useState, useCallback, useMemo, useRef, memo } from "react";
 import "./styles.css";
 import { FaSpinner, FaSun, FaMoon, FaCog } from "react-icons/fa";
 import { Button } from "@/components/ui/button";
@@ -8,6 +8,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Input } from "@/components/ui/input";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
 import { Command, CommandEmpty, CommandGroup, CommandInput, CommandItem, CommandList } from "@/components/ui/command";
 import { BookOpen, Search, Check, Mic, MicOff, X } from "lucide-react";
 import { allSurahs, SurahInfo } from "@/app/lib/surah-definitions";
@@ -18,6 +26,12 @@ import {
   useRecitationFollower,
   type FollowerSnapshot,
 } from "./recitation/useRecitationFollower";
+import { isRecordingAvailable } from "./recitation/sessionRecorder";
+import {
+  readRecordingConsent,
+  writeRecordingConsent,
+  type RecordingConsent,
+} from "./recitation/recordingConsent";
 
 interface PageContent {
   html_content: string;
@@ -149,6 +163,8 @@ interface QuranLineProps {
   hlStart: number | null;
   hlEnd: number | null;
   hlWord: number | null;
+  /** Position is the last known one while recognition re-locates: dim it. */
+  hlHolding: boolean;
 }
 
 /**
@@ -157,7 +173,13 @@ interface QuranLineProps {
  * skipping spans that hold only waqf marks — mirroring the recitation
  * indexer so highlight id ranges line up exactly.
  */
-const QuranLine = memo(function QuranLine({ line, hlStart, hlEnd, hlWord }: QuranLineProps) {
+const QuranLine = memo(function QuranLine({
+  line,
+  hlStart,
+  hlEnd,
+  hlWord,
+  hlHolding,
+}: QuranLineProps) {
   const alignmentClass = line.isCentered
     ? "text-center flex justify-center"
     : "flex justify-between";
@@ -187,7 +209,11 @@ const QuranLine = memo(function QuranLine({ line, hlStart, hlEnd, hlWord }: Qura
           return (
             <span
               key={wordIndex}
-              className={cn("arabic-num-marker", inAyah && "recited-ayah")}
+              className={cn(
+                "arabic-num-marker",
+                inAyah && "recited-ayah",
+                inAyah && hlHolding && "recited-holding"
+              )}
               data-wid={spanId ?? undefined}
             >
               {wordData.text}
@@ -201,7 +227,8 @@ const QuranLine = memo(function QuranLine({ line, hlStart, hlEnd, hlWord }: Qura
               "word",
               wordData.ayahClass,
               inAyah && "recited-ayah",
-              isCurrent && "recited-word"
+              isCurrent && "recited-word",
+              inAyah && hlHolding && "recited-holding"
             )}
             data-wid={spanId ?? undefined}
           >
@@ -222,10 +249,12 @@ function ListeningPill({
   snapshot,
   onStop,
   onDismissError,
+  onStopSharing,
 }: {
   snapshot: FollowerSnapshot;
   onStop: () => void;
   onDismissError: () => void;
+  onStopSharing: () => void;
 }) {
   if (snapshot.status === "idle") return null;
 
@@ -284,6 +313,17 @@ function ListeningPill({
               className="text-xs text-gray-500 dark:text-gray-400 truncate max-w-[16rem]"
             >
               {snapshot.tail}
+            </span>
+          )}
+          {snapshot.recording && (
+            <span className="text-xs text-gray-500 dark:text-gray-400 whitespace-nowrap">
+              Sharing this session ·{" "}
+              <button
+                onClick={onStopSharing}
+                className="underline underline-offset-2 hover:text-gray-800 dark:hover:text-gray-100"
+              >
+                Stop sharing
+              </button>
             </span>
           )}
         </div>
@@ -378,23 +418,117 @@ export default function QuranReader() {
     };
   }, [listenRequested, quranData, loading]);
 
-  const { snapshot, listening, start: startListening, stop: stopListening } =
-    useRecitationFollower(recitationIndex);
+  // Mirrors pageNumber for callbacks and effects that must not re-run on it.
+  const pageNumberRef = useRef(pageNumber);
+  pageNumberRef.current = pageNumber;
+
+  const {
+    snapshot,
+    listening,
+    start: startListening,
+    stop: stopListening,
+    stopSharing,
+    logEvent,
+  } = useRecitationFollower(recitationIndex, () => ({
+    qiraat,
+    font,
+    page: pageNumberRef.current,
+  }));
+
+  // Sharing recordings is opt-in, asked once per browser, and only offered
+  // when the server has private storage for them.
+  const [recordingAvailable, setRecordingAvailable] = useState(false);
+  const [recordingConsent, setRecordingConsent] = useState<RecordingConsent | null>(null);
+  const [consentPromptOpen, setConsentPromptOpen] = useState(false);
+  // Dismissed without an answer: not asked again until the next visit.
+  const [consentPromptDismissed, setConsentPromptDismissed] = useState(false);
+
+  useEffect(() => {
+    setRecordingConsent(readRecordingConsent());
+    let cancelled = false;
+    void isRecordingAvailable().then((available) => {
+      if (!cancelled) setRecordingAvailable(available);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const chooseRecordingConsent = useCallback(
+    (choice: RecordingConsent) => {
+      writeRecordingConsent(choice);
+      setRecordingConsent(choice);
+      if (choice === "declined") stopSharing();
+    },
+    [stopSharing]
+  );
 
   const toggleListening = useCallback(() => {
     if (listening) {
       stopListening();
-    } else {
-      setListenRequested(true);
-      startListening();
+      return;
     }
-  }, [listening, startListening, stopListening]);
+    // Start indexing now so the reader is ready by the time they answer.
+    setListenRequested(true);
+    if (recordingAvailable && recordingConsent === null && !consentPromptDismissed) {
+      setConsentPromptOpen(true);
+      return;
+    }
+    startListening({ record: recordingAvailable && recordingConsent === "granted" });
+  }, [
+    listening,
+    recordingAvailable,
+    recordingConsent,
+    consentPromptDismissed,
+    startListening,
+    stopListening,
+  ]);
 
-  // Jump to the detected ayah's page whenever the detected position moves.
+  /**
+   * Answer from the first-use prompt; follow-along starts either way. Starting
+   * from the button click matters: Firefox's speech model download needs the
+   * click's user activation.
+   */
+  const answerConsentPrompt = useCallback(
+    (choice: RecordingConsent) => {
+      setConsentPromptOpen(false);
+      writeRecordingConsent(choice);
+      setRecordingConsent(choice);
+      startListening({ record: choice === "granted" });
+    },
+    [startListening]
+  );
+
+  /**
+   * Escape or a click outside cancels: nothing starts (Escape grants no user
+   * activation, which Firefox's model download needs), and the next press of
+   * Follow along starts without asking again during this visit.
+   */
+  const dismissConsentPrompt = useCallback(() => {
+    setConsentPromptOpen(false);
+    setConsentPromptDismissed(true);
+  }, []);
+
+  // Follow the reciter's page. displayPage leads the recited word by a few
+  // words so the turn lands while they are finishing the page, not after.
+  const followTurnRef = useRef<number | null>(null);
   useEffect(() => {
-    if (snapshot.phase !== "locked" || snapshot.page === null) return;
-    setPageNumber((prev) => (prev === snapshot.page ? prev : (snapshot.page as number)));
-  }, [snapshot.phase, snapshot.page, snapshot.surah, snapshot.ayah]);
+    if (snapshot.phase !== "locked" || snapshot.displayPage === null) return;
+    const next = snapshot.displayPage;
+    if (pageNumberRef.current === next) return;
+    followTurnRef.current = next;
+    setPageNumber(next);
+  }, [snapshot.phase, snapshot.displayPage]);
+
+  // Record every page shown during a session, and who turned to it: a reader
+  // turning pages themselves while following is the clearest sign that
+  // tracking let them down.
+  useEffect(() => {
+    if (!listening) return;
+    const by = followTurnRef.current === pageNumber ? "follow" : "user";
+    followTurnRef.current = null;
+    logEvent({ type: "view", page: pageNumber, by });
+  }, [pageNumber, listening, logEvent]);
 
   // Keep the recited word in view as it advances. Scrolls are instant:
   // smooth animations get canceled/paused by per-word re-renders and
@@ -404,13 +538,24 @@ export default function QuranReader() {
   useEffect(() => {
     if (snapshot.phase !== "locked" || snapshot.wordId === null || loading) return;
     const ensureVisible = () => {
-      const el = document.querySelector(`[data-wid="${snapshot.wordId}"]`);
-      if (!el) return;
       const viewportH = Math.max(
         window.innerHeight || 0,
         document.documentElement.clientHeight || 0
       );
       if (viewportH === 0) return;
+      const el = document.querySelector(`[data-wid="${snapshot.wordId}"]`);
+      if (!el) {
+        // The page turned ahead of the recitation, so the recited word is
+        // still on the previous page: show the top of the new one, which is
+        // where the reader is about to continue.
+        const mushaf = document.getElementById("mushaf-display");
+        if (!mushaf) return;
+        const pageTop = mushaf.getBoundingClientRect().top;
+        if (pageTop < 0 || pageTop > viewportH / 2) {
+          mushaf.scrollIntoView({ behavior: "auto", block: "start" });
+        }
+        return;
+      }
       const rect = el.getBoundingClientRect();
       if (rect.top >= 100 && rect.bottom <= viewportH - 140) return;
       el.scrollIntoView({ behavior: "auto", block: "center" });
@@ -664,6 +809,26 @@ export default function QuranReader() {
                       </SelectContent>
                     </Select>
                   </div>
+                  {recordingAvailable && (
+                    <label className="flex items-start gap-2 text-sm font-medium cursor-pointer">
+                      <input
+                        type="checkbox"
+                        className="mt-0.5 h-4 w-4 shrink-0 accent-emerald-600"
+                        checked={recordingConsent === "granted"}
+                        onChange={(e) =>
+                          chooseRecordingConsent(e.target.checked ? "granted" : "declined")
+                        }
+                      />
+                      <span>
+                        Share follow-along recordings
+                        <span className="block text-xs font-normal text-muted-foreground mt-1">
+                          Your recitation audio and what the reader showed, stored privately
+                          and used only to improve follow-along. Turning it on applies from
+                          your next session; turning it off stops sharing immediately.
+                        </span>
+                      </span>
+                    </label>
+                  )}
                 </div>
               </PopoverContent>
             </Popover>
@@ -697,7 +862,7 @@ export default function QuranReader() {
                         let hlEnd: number | null = null;
                         let hlWord: number | null = null;
                         if (
-                          snapshot.phase === "locked" &&
+                          listening &&
                           snapshot.ayahStartId !== null &&
                           snapshot.ayahEndId !== null &&
                           line.firstWordId &&
@@ -721,6 +886,7 @@ export default function QuranReader() {
                             hlStart={hlStart}
                             hlEnd={hlEnd}
                             hlWord={hlWord}
+                            hlHolding={snapshot.phase !== "locked"}
                           />
                         );
                       })}
@@ -755,7 +921,37 @@ export default function QuranReader() {
         snapshot={snapshot}
         onStop={toggleListening}
         onDismissError={stopListening}
+        onStopSharing={() => chooseRecordingConsent("declined")}
       />
+      <Dialog
+        open={consentPromptOpen}
+        onOpenChange={(open) => {
+          if (!open) dismissConsentPrompt();
+        }}
+      >
+        <DialogContent showCloseButton={false} className="sm:max-w-md">
+          <DialogHeader>
+            <DialogTitle>Help improve follow-along?</DialogTitle>
+            <DialogDescription>
+              Share recordings of your follow-along sessions: the audio of your recitation
+              and what the reader showed as you recited. They are stored privately and used
+              only to improve how follow-along keeps up with recitation. You can change this
+              anytime in Settings.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button variant="outline" onClick={() => answerConsentPrompt("declined")}>
+              No thanks
+            </Button>
+            <Button
+              className="bg-emerald-600 hover:bg-emerald-700 text-white"
+              onClick={() => answerConsentPrompt("granted")}
+            >
+              Share recordings
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
     </div>
   );

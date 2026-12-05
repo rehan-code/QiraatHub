@@ -53,6 +53,29 @@ export function ayahKey(surah: number, ayah: number): string {
   return `${surah}:${ayah}`;
 }
 
+/**
+ * How far ahead of the recited word the page turns. Recognition already lags
+ * the voice by a beat, so turning exactly on the page's last word leaves the
+ * reader looking at a page they have finished; a few words of lead puts the
+ * next page under their eyes while they are still finishing this one.
+ */
+export const PAGE_TURN_LEAD_WORDS = 5;
+
+/**
+ * The page to show for a recited word: the next one once fewer than `lead`
+ * words remain on the current page. Never skips a page, so the reader always
+ * sees every page even if recognition jumps a few words.
+ */
+export function followPage(
+  index: RecitationIndex,
+  word: IndexedWord,
+  lead = PAGE_TURN_LEAD_WORDS
+): number {
+  const ahead = index.words[word.seq + lead];
+  if (!ahead || ahead.page <= word.page) return word.page;
+  return word.page + 1;
+}
+
 const TOKEN_RE =
   /<span class=['"]surah-name-v4 me-2['"]>surah(\d+)<\/span>|<p class=['"]quran-line[^>]*?data-first-word-id=['"](\d+)['"][^>]*?>|<span class="word[^"]*"[^>]*><span class="text"[^>]*>([^<]*)<\/span><\/span>|<span class="arabic-num-marker"[^>]*>([^<]*)<\/span>/g;
 
