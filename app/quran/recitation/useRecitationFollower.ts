@@ -11,7 +11,7 @@
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RecitationTracker } from "./engine";
-import type { RecitationIndex } from "./indexer";
+import { followPage, type RecitationIndex } from "./indexer";
 import {
   createSpeechSession,
   isSpeechRecognitionSupported,
@@ -27,8 +27,14 @@ export interface FollowerSnapshot {
   phase: "searching" | "locked" | null;
   surah: number | null;
   ayah: number | null;
-  /** Page of the currently recited word (jump target). */
+  /** Page of the currently recited word. */
   page: number | null;
+  /**
+   * Page the reader should be looking at: `page`, or the next one once the
+   * recitation is a few words from the end of it, so the turn lands before
+   * they run out of line rather than after.
+   */
+  displayPage: number | null;
   /** Span id of the current word (word-level highlight + scroll target). */
   wordId: number | null;
   /** Span id range of the current ayah (ayah highlight). */
@@ -47,6 +53,7 @@ const IDLE: FollowerSnapshot = {
   surah: null,
   ayah: null,
   page: null,
+  displayPage: null,
   wordId: null,
   ayahStartId: null,
   ayahEndId: null,
@@ -81,6 +88,7 @@ export function useRecitationFollower(index: RecitationIndex | null) {
       prev.surah === next.surah &&
       prev.ayah === next.ayah &&
       prev.page === next.page &&
+      prev.displayPage === next.displayPage &&
       prev.tail === next.tail &&
       prev.micActive === next.micActive &&
       prev.error === next.error
@@ -116,6 +124,7 @@ export function useRecitationFollower(index: RecitationIndex | null) {
             surah: r.word.surah,
             ayah: r.word.ayah,
             page: r.word.page,
+            displayPage: followPage(index, r.word),
             wordId: r.word.id,
             ayahStartId: r.ayah.startId,
             ayahEndId: r.ayah.endId,

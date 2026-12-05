@@ -263,3 +263,19 @@
 .dark #mushaf-display .arabic-num-marker.recited-ayah {
   background-color: rgba(70, 172, 113, 0.28);
 }
+/* Recognition briefly lost the reciter: hold the last position, faded, so
+   the reader keeps their place instead of the highlight vanishing. */
+#mushaf-display .word.recited-ayah.recited-holding .text,
+.dark #mushaf-display .word.recited-ayah.recited-holding .text {
+  background-color: rgba(70, 172, 113, 0.1);
+}
+
+#mushaf-display .word.recited-word.recited-holding .text,
+.dark #mushaf-display .word.recited-word.recited-holding .text {
+  background-color: rgba(70, 172, 113, 0.22);
+}
+
+#mushaf-display .arabic-num-marker.recited-ayah.recited-holding,
+.dark #mushaf-display .arabic-num-marker.recited-ayah.recited-holding {
+  background-color: rgba(70, 172, 113, 0.1);
+}

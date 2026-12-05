@@ -19,6 +19,8 @@ import {
 import {
   buildRecitationIndex,
   ayahKey,
+  followPage,
+  PAGE_TURN_LEAD_WORDS,
   type RecitationIndex,
 } from "../app/quran/recitation/indexer";
 import {
@@ -75,6 +77,50 @@ function feedInto(tracker: RecitationTracker, text: string): TrackerResult {
     last = tracker.feed(acc, "");
   }
   return last;
+}
+
+/**
+ * Feeds a tracker the way speech.ts does: one append-only final transcript
+ * that grows across the session (feedInto above restarts its transcript per
+ * call, which exercises a different path).
+ */
+class Session {
+  readonly tracker: RecitationTracker;
+  private toks: string[] = [];
+  constructor(index: RecitationIndex) {
+    this.tracker = new RecitationTracker(index);
+  }
+  /** Speak words, one recognition event each. */
+  say(text: string): TrackerResult {
+    let last: TrackerResult = this.tracker.feed(this.toks.join(" "), "");
+    for (const w of text.trim().split(/\s+/)) {
+      this.toks.push(w);
+      last = this.tracker.feed(this.toks.join(" "), "");
+    }
+    return last;
+  }
+  /** The recognizer re-emits its own last `n` final words. */
+  replayTail(n: number): TrackerResult {
+    this.toks = this.toks.concat(this.toks.slice(-n));
+    return this.tracker.feed(this.toks.join(" "), "");
+  }
+  /** The recognizer drops its last `n` finals and re-sends them changed. */
+  rewriteTail(n: number, replacement: string): TrackerResult {
+    this.toks = this.toks.slice(0, -n);
+    this.tracker.feed(this.toks.join(" "), "");
+    return this.say(replacement);
+  }
+  /** A volatile interim tail that the next event will retract. */
+  interim(text: string): TrackerResult {
+    return this.tracker.feed(this.toks.join(" "), text);
+  }
+  /** Words of the index, as a recognizer with no errors would report them. */
+  static spoken(index: RecitationIndex, startSeq: number, count: number): string {
+    return index.words
+      .slice(startSeq, startSeq + count)
+      .map((w) => w.norm)
+      .join(" ");
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +419,185 @@ section("search performance");
   const ms = Date.now() - t;
   console.log(`  common-word search took ${ms}ms`);
   check("search under 500ms", ms < 500, `${ms}ms`);
+}
+
+// ---------------------------------------------------------------------------
+section("recognizer replays its own final text (no forward leap)");
+{
+  /**
+   * Restart boundaries and re-segmentation make the recognizer re-emit words
+   * it already reported. Applying them again marches the anchor on to the
+   * NEXT occurrence of the phrase, so in repeated passages the drift
+   * compounds until the reader is thrown ayahs — and pages — ahead of
+   * themselves. Ar-Rahman (refrain x31) and Al-Qamar are the sharp cases.
+   */
+  const cases: Array<[string, number, number]> = [
+    // surah:ayah to start from, replay every N words, words replayed
+    ["55:1", 25, 4],
+    ["55:1", 8, 2],
+    ["55:12", 12, 3],
+    ["55:12", 15, 5],
+    ["54:1", 12, 3],
+    ["26:1", 25, 4],
+  ];
+  for (const [key, every, tail] of cases) {
+    const startSeq = hafs.ayahByKey.get(key)!.startSeq;
+    const tracker = new RecitationTracker(hafs);
+    let toks: string[] = [];
+    let worstDrift = 0;
+    let worst = "";
+    for (let k = 0; k < 300; k++) {
+      const truth = hafs.words[startSeq + k];
+      if (!truth) break;
+      toks.push(truth.norm);
+      if (k > 0 && k % every === 0 && toks.length > tail) {
+        toks = toks.concat(toks.slice(-tail)); // recognizer repeats itself
+      }
+      const r = tracker.feed(toks.join(" "), "");
+      if (r.phase !== "locked" || !r.word) continue;
+      const d = r.word.seq - (startSeq + k);
+      if (Math.abs(d) > Math.abs(worstDrift)) {
+        worstDrift = d;
+        worst = `at ${truth.surah}:${truth.ayah} p${truth.page} showed ${r.word.surah}:${r.word.ayah} p${r.word.page}`;
+      }
+    }
+    check(
+      `${key} survives a ${tail}-word replay every ${every} words`,
+      Math.abs(worstDrift) <= 8,
+      `drift ${worstDrift} — ${worst}`
+    );
+  }
+
+  // A replay must not move an established position at all, and the reciter
+  // carrying on afterwards must still advance.
+  const refrain = hafs.ayahByKey.get(ayahKey(55, 15))!;
+  const sess = new Session(hafs);
+  const before = sess.say(Session.spoken(hafs, refrain.startSeq - 14, 20));
+  check("locked before replay", before.phase === "locked", fmt(before));
+  const after = sess.replayTail(3);
+  check(
+    "replayed tail does not move the position",
+    after.phase === "locked" && after.word?.seq === before.word?.seq,
+    `${fmt(before)} -> ${fmt(after)}`
+  );
+  const onward = sess.say(Session.spoken(hafs, refrain.startSeq + 6, 8));
+  check(
+    "recitation continues forward after a replay",
+    onward.phase === "locked" && (onward.word?.seq ?? 0) > refrain.startSeq + 6,
+    fmt(onward)
+  );
+}
+
+// ---------------------------------------------------------------------------
+section("recognizer rewrites its own final tail");
+{
+  // Chrome revises finals: the transcript shrinks, then regrows with
+  // different words. Only the changed words may be re-applied.
+  const kursi = hafs.ayahByKey.get(ayahKey(2, 255))!;
+  const sess = new Session(hafs);
+  const before = sess.say(Session.spoken(hafs, kursi.startSeq, 12));
+  check("locked in 2:255", fmt(before).startsWith("2:255"), fmt(before));
+  // same audio, re-reported with a mangled last word
+  const after = sess.rewriteTail(2, "ولا نووم");
+  const drift = Math.abs((after.word?.seq ?? -1) - (before.word?.seq ?? -1));
+  check(
+    "rewritten tail keeps the position within a word or two",
+    after.phase === "locked" && drift <= 2,
+    `${fmt(before)} -> ${fmt(after)} (drift ${drift})`
+  );
+}
+
+// ---------------------------------------------------------------------------
+section("interim text may not relocate an established lock");
+{
+  // Interim results are retracted wholesale by the next event, so acting on
+  // them is what made the page flick to an unrelated spot and back.
+  const sess = new Session(hafs);
+  const before = sess.say("قل هو الله احد الله الصمد");
+  check("locked in 112", before.word?.surah === 112, fmt(before));
+  const during = sess.interim(
+    "الله لا اله الا هو الحي القيوم لا تاخذه سنة ولا نوم"
+  );
+  check(
+    "interim recitation of 2:255 does not move the reader",
+    during.word?.surah === 112,
+    fmt(during)
+  );
+  // the same words as FINAL text are a real jump and must be followed
+  const after = sess.say(
+    "الله لا اله الا هو الحي القيوم لا تاخذه سنة ولا نوم"
+  );
+  check("final text still relocates to 2:255", fmt(after).startsWith("2:255"), fmt(after));
+}
+
+// ---------------------------------------------------------------------------
+section("local recovery after a mangled run (no distant jump)");
+{
+  // A burst of unrecognizable words must not strand the highlight or throw
+  // the reader into another surah: recovery stays near where they were.
+  const start = hafs.ayahByKey.get(ayahKey(18, 10))!.startSeq;
+  const sess = new Session(hafs);
+  const before = sess.say(Session.spoken(hafs, start, 12));
+  check("locked in Al-Kahf", before.word?.surah === 18, fmt(before));
+  sess.say("كركرة بربرة طرطرة فرفرة شرشرة");
+  const after = sess.say(Session.spoken(hafs, start + 20, 10));
+  check(
+    "recovers in Al-Kahf rather than elsewhere",
+    after.phase === "locked" && after.word?.surah === 18,
+    fmt(after)
+  );
+  const drift = Math.abs((after.word?.seq ?? 0) - (start + 29));
+  check("recovers close to the true position", drift <= 10, `drift ${drift}`);
+}
+
+// ---------------------------------------------------------------------------
+section("page turn leads the recitation");
+{
+  const { words } = hafs;
+  // A boundary where the page changes between consecutive words.
+  let boundary = -1;
+  for (let i = 1; i < words.length; i++) {
+    if (words[i].page === 3 && words[i - 1].page === 2) {
+      boundary = i;
+      break;
+    }
+  }
+  check("found the page 2/3 boundary", boundary > 0, `got ${boundary}`);
+  const lastOnPage = words[boundary - 1];
+  check(
+    "last word of page 2 shows page 3",
+    followPage(hafs, lastOnPage) === 3,
+    `got ${followPage(hafs, lastOnPage)}`
+  );
+  check(
+    "lead words before the boundary already show page 3",
+    followPage(hafs, words[boundary - PAGE_TURN_LEAD_WORDS]) === 3,
+    `got ${followPage(hafs, words[boundary - PAGE_TURN_LEAD_WORDS])}`
+  );
+  check(
+    "earlier in the page still shows page 2",
+    followPage(hafs, words[boundary - PAGE_TURN_LEAD_WORDS - 6]) === 2,
+    `got ${followPage(hafs, words[boundary - PAGE_TURN_LEAD_WORDS - 6])}`
+  );
+  check(
+    "first word of page 3 shows page 3",
+    followPage(hafs, words[boundary]) === 3,
+    `got ${followPage(hafs, words[boundary])}`
+  );
+  // Across the whole mushaf the lead may never skip a page or go backwards.
+  let skips = 0;
+  let backwards = 0;
+  for (const w of words) {
+    const p = followPage(hafs, w);
+    if (p > w.page + 1) skips++;
+    if (p < w.page) backwards++;
+  }
+  check("never skips a page", skips === 0, `${skips} skips`);
+  check("never turns backwards", backwards === 0, `${backwards} backwards`);
+  check(
+    "last word of the mushaf stays on page 604",
+    followPage(hafs, words[words.length - 1]) === 604
+  );
 }
 
 // ---------------------------------------------------------------------------

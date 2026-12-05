@@ -19,6 +19,19 @@ its page, highlights it word-by-word and keeps scrolling with the reciter.
   recognizer orthography (`arabic.ts`), and a tracker locks onto and follows
   the recitation, tolerating recognition noise, isti'adha/basmallah, and the
   Quran's many repeated phrases (`engine.ts`).
+- The page turns `PAGE_TURN_LEAD_WORDS` words before the reciter reaches the
+  end of it (`followPage` in `indexer.ts`), so the next page is already under
+  the reader's eyes while they finish the last line instead of after it.
+- Staying with the reciter is mostly a matter of distrusting the recognizer.
+  It replays and rewrites its own final transcript (restart boundaries,
+  re-segmentation), so the tracker applies only the words that actually
+  changed and treats a word matching just behind the anchor as a repeat
+  rather than chasing the next occurrence of the phrase ahead — without that,
+  repeated passages such as Ar-Rahman's refrain drift the reader forward an
+  ayah at a time. Volatile interim text may follow along but may never
+  relocate an established position, and when the follow window does lose the
+  reciter the engine re-aligns within a couple of pages before considering a
+  global search, so a recovery lands near them rather than in another surah.
 - The engine and indexer are covered by a test suite that runs against the
   real mushaf data:
 

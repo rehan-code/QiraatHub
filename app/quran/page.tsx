@@ -142,6 +142,8 @@ interface QuranLineProps {
   hlStart: number | null;
   hlEnd: number | null;
   hlWord: number | null;
+  /** Position is the last known one while recognition re-locates: dim it. */
+  hlHolding: boolean;
 }
 
 /**
@@ -150,7 +152,13 @@ interface QuranLineProps {
  * skipping spans that hold only waqf marks — mirroring the recitation
  * indexer so highlight id ranges line up exactly.
  */
-const QuranLine = memo(function QuranLine({ line, hlStart, hlEnd, hlWord }: QuranLineProps) {
+const QuranLine = memo(function QuranLine({
+  line,
+  hlStart,
+  hlEnd,
+  hlWord,
+  hlHolding,
+}: QuranLineProps) {
   const alignmentClass = line.isCentered
     ? "text-center flex justify-center"
     : "flex justify-between";
@@ -180,7 +188,11 @@ const QuranLine = memo(function QuranLine({ line, hlStart, hlEnd, hlWord }: Qura
           return (
             <span
               key={wordIndex}
-              className={cn("arabic-num-marker", inAyah && "recited-ayah")}
+              className={cn(
+                "arabic-num-marker",
+                inAyah && "recited-ayah",
+                inAyah && hlHolding && "recited-holding"
+              )}
               data-wid={spanId ?? undefined}
             >
               {wordData.text}
@@ -194,7 +206,8 @@ const QuranLine = memo(function QuranLine({ line, hlStart, hlEnd, hlWord }: Qura
               "word",
               wordData.ayahClass,
               inAyah && "recited-ayah",
-              isCurrent && "recited-word"
+              isCurrent && "recited-word",
+              inAyah && hlHolding && "recited-holding"
             )}
             data-wid={spanId ?? undefined}
           >
@@ -383,11 +396,13 @@ export default function QuranReader() {
     }
   }, [listening, startListening, stopListening]);
 
-  // Jump to the detected ayah's page whenever the detected position moves.
+  // Follow the reciter's page. displayPage leads the recited word by a few
+  // words so the turn lands while they are finishing the page, not after.
   useEffect(() => {
-    if (snapshot.phase !== "locked" || snapshot.page === null) return;
-    setPageNumber((prev) => (prev === snapshot.page ? prev : (snapshot.page as number)));
-  }, [snapshot.phase, snapshot.page, snapshot.surah, snapshot.ayah]);
+    if (snapshot.phase !== "locked" || snapshot.displayPage === null) return;
+    const next = snapshot.displayPage;
+    setPageNumber((prev) => (prev === next ? prev : next));
+  }, [snapshot.phase, snapshot.displayPage]);
 
   // Keep the recited word in view as it advances. Scrolls are instant:
   // smooth animations get canceled/paused by per-word re-renders and
@@ -397,13 +412,24 @@ export default function QuranReader() {
   useEffect(() => {
     if (snapshot.phase !== "locked" || snapshot.wordId === null || loading) return;
     const ensureVisible = () => {
-      const el = document.querySelector(`[data-wid="${snapshot.wordId}"]`);
-      if (!el) return;
       const viewportH = Math.max(
         window.innerHeight || 0,
         document.documentElement.clientHeight || 0
       );
       if (viewportH === 0) return;
+      const el = document.querySelector(`[data-wid="${snapshot.wordId}"]`);
+      if (!el) {
+        // The page turned ahead of the recitation, so the recited word is
+        // still on the previous page: show the top of the new one, which is
+        // where the reader is about to continue.
+        const mushaf = document.getElementById("mushaf-display");
+        if (!mushaf) return;
+        const pageTop = mushaf.getBoundingClientRect().top;
+        if (pageTop < 0 || pageTop > viewportH / 2) {
+          mushaf.scrollIntoView({ behavior: "auto", block: "start" });
+        }
+        return;
+      }
       const rect = el.getBoundingClientRect();
       if (rect.top >= 100 && rect.bottom <= viewportH - 140) return;
       el.scrollIntoView({ behavior: "auto", block: "center" });
@@ -690,7 +716,7 @@ export default function QuranReader() {
                         let hlEnd: number | null = null;
                         let hlWord: number | null = null;
                         if (
-                          snapshot.phase === "locked" &&
+                          listening &&
                           snapshot.ayahStartId !== null &&
                           snapshot.ayahEndId !== null &&
                           line.firstWordId &&
@@ -714,6 +740,7 @@ export default function QuranReader() {
                             hlStart={hlStart}
                             hlEnd={hlEnd}
                             hlWord={hlWord}
+                            hlHolding={snapshot.phase !== "locked"}
                           />
                         );
                       })}
