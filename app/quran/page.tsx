@@ -509,8 +509,8 @@ export default function QuranReader() {
     setConsentPromptDismissed(true);
   }, []);
 
-  // Follow the reciter's page. displayPage leads the recited word by a few
-  // words so the turn lands while they are finishing the page, not after.
+  // Follow the reciter's page. displayPage turns on the page's second-last
+  // word so the turn lands while they are finishing the page, not after.
   const followTurnRef = useRef<number | null>(null);
   useEffect(() => {
     if (snapshot.phase !== "locked" || snapshot.displayPage === null) return;
