@@ -7,11 +7,20 @@
  * prepared). While the user wants to listen and the index is ready, a
  * speech session runs; each transcript update advances the tracker and the
  * snapshot exposes the current position for highlighting/navigation.
+ *
+ * When started with `record: true` (the reader agreed to share), the same
+ * session is also recorded: audio plus a trace of every recognition event,
+ * tracker decision and page shown, for improving follow-along later.
  */
 
 import { useCallback, useEffect, useRef, useState } from "react";
 import { RecitationTracker } from "./engine";
 import { followPage, type RecitationIndex } from "./indexer";
+import {
+  SessionRecorder,
+  type SessionContext,
+  type TraceEvent,
+} from "./sessionRecorder";
 import {
   createSpeechSession,
   isSpeechRecognitionSupported,
@@ -44,7 +53,14 @@ export interface FollowerSnapshot {
   tail: string;
   /** True once the recognizer is actually capturing audio (mic granted). */
   micActive: boolean;
+  /** This session is being recorded and shared (the reader agreed). */
+  recording: boolean;
   error: string | null;
+}
+
+export interface StartOptions {
+  /** Record and share this session; only when the reader has agreed. */
+  record: boolean;
 }
 
 const IDLE: FollowerSnapshot = {
@@ -59,6 +75,7 @@ const IDLE: FollowerSnapshot = {
   ayahEndId: null,
   tail: "",
   micActive: false,
+  recording: false,
   error: null,
 };
 
@@ -70,7 +87,14 @@ function tailOf(finalText: string, interimText: string, words = 5): string {
   return all.slice(-words).join(" ");
 }
 
-export function useRecitationFollower(index: RecitationIndex | null) {
+/**
+ * @param recordingContext describes what is on screen when a recorded
+ *   session starts (read at that moment, so it may change every render).
+ */
+export function useRecitationFollower(
+  index: RecitationIndex | null,
+  recordingContext: () => SessionContext
+) {
   const [wantListening, setWantListening] = useState(false);
   const [snapshot, setSnapshot] = useState<FollowerSnapshot>(IDLE);
   const sessionRef = useRef<SpeechSession | null>(null);
@@ -78,6 +102,12 @@ export function useRecitationFollower(index: RecitationIndex | null) {
   const snapshotRef = useRef<FollowerSnapshot>(IDLE);
   // Invalidates in-flight start() permission checks when stop() is called.
   const startTokenRef = useRef(0);
+  const recordRequestedRef = useRef(false);
+  const recorderRef = useRef<SessionRecorder | null>(null);
+  // Why the running session ends, for the recording's end marker.
+  const stopReasonRef = useRef("ended");
+  const contextRef = useRef(recordingContext);
+  contextRef.current = recordingContext;
 
   const update = useCallback((next: FollowerSnapshot) => {
     const prev = snapshotRef.current;
@@ -91,6 +121,7 @@ export function useRecitationFollower(index: RecitationIndex | null) {
       prev.displayPage === next.displayPage &&
       prev.tail === next.tail &&
       prev.micActive === next.micActive &&
+      prev.recording === next.recording &&
       prev.error === next.error
     ) {
       return;
@@ -107,29 +138,68 @@ export function useRecitationFollower(index: RecitationIndex | null) {
     }
 
     const tracker = new RecitationTracker(index);
+    // Assigned once the session exists; callbacks only fire after start().
+    let recorder: SessionRecorder | null = null;
+    let prevFinal = "";
+    let prevTrackKey = "";
+
     const session = createSpeechSession({
       onCaptureStart: () => {
+        recorder?.log({ type: "speech", event: "capture" });
         const prev = snapshotRef.current;
         if (prev.status === "listening" && !prev.micActive) {
           update({ ...prev, micActive: true });
         }
       },
+      onDiagnostic: (event, detail) => {
+        recorder?.log({ type: "speech", event, detail });
+      },
       onTranscript: (finalText, interimText) => {
+        if (recorder) {
+          let keep = 0;
+          const shared = Math.min(prevFinal.length, finalText.length);
+          while (keep < shared && prevFinal.charCodeAt(keep) === finalText.charCodeAt(keep)) {
+            keep++;
+          }
+          recorder.log({ type: "asr", keep, add: finalText.slice(keep), interim: interimText });
+          prevFinal = finalText;
+        }
+
         const r = tracker.feed(finalText, interimText);
         const tail = tailOf(finalText, interimText);
-        if (r.phase === "locked" && r.word && r.ayah) {
+        const locked = r.phase === "locked" && r.word && r.ayah ? r : null;
+        const displayPage = locked?.word ? followPage(index, locked.word) : null;
+
+        const trackKey = locked?.word ? String(locked.word.seq) : "searching";
+        if (recorder && trackKey !== prevTrackKey) {
+          prevTrackKey = trackKey;
+          recorder.log({
+            type: "track",
+            phase: locked ? "locked" : "searching",
+            surah: locked?.word?.surah ?? null,
+            ayah: locked?.word?.ayah ?? null,
+            seq: locked?.word?.seq ?? null,
+            page: locked?.word?.page ?? null,
+            displayPage,
+            wordId: locked?.word?.id ?? null,
+          });
+        }
+
+        const recording = recorderRef.current !== null;
+        if (locked?.word && locked.ayah) {
           update({
             status: "listening",
             phase: "locked",
-            surah: r.word.surah,
-            ayah: r.word.ayah,
-            page: r.word.page,
-            displayPage: followPage(index, r.word),
-            wordId: r.word.id,
-            ayahStartId: r.ayah.startId,
-            ayahEndId: r.ayah.endId,
+            surah: locked.word.surah,
+            ayah: locked.word.ayah,
+            page: locked.word.page,
+            displayPage,
+            wordId: locked.word.id,
+            ayahStartId: locked.ayah.startId,
+            ayahEndId: locked.ayah.endId,
             tail,
             micActive: true,
+            recording,
             error: null,
           });
         } else {
@@ -141,11 +211,13 @@ export function useRecitationFollower(index: RecitationIndex | null) {
             phase: "searching",
             tail,
             micActive: true,
+            recording,
             error: null,
           });
         }
       },
       onFatalError: (message) => {
+        stopReasonRef.current = `speech-error: ${message}`;
         setWantListening(false);
         update({ ...IDLE, status: "error", error: message });
       },
@@ -162,17 +234,26 @@ export function useRecitationFollower(index: RecitationIndex | null) {
       return;
     }
 
+    if (recordRequestedRef.current) {
+      recorder = new SessionRecorder(contextRef.current());
+      recorder.start();
+    }
+    recorderRef.current = recorder;
+    stopReasonRef.current = "ended";
     sessionRef.current = session;
-    update({ ...IDLE, status: "listening", phase: "searching" });
+    update({ ...IDLE, status: "listening", phase: "searching", recording: recorder !== null });
     session.start();
 
     return () => {
       sessionRef.current = null;
       session.stop();
+      if (recorderRef.current === recorder) recorderRef.current = null;
+      void recorder?.stop(stopReasonRef.current);
     };
   }, [wantListening, index, update]);
 
-  const start = useCallback(() => {
+  const start = useCallback((options: StartOptions) => {
+    recordRequestedRef.current = options.record;
     if (!isSpeechRecognitionSupported()) {
       update({
         ...IDLE,
@@ -199,9 +280,24 @@ export function useRecitationFollower(index: RecitationIndex | null) {
 
   const stop = useCallback(() => {
     startTokenRef.current++;
+    stopReasonRef.current = "user";
     setWantListening(false);
     update(IDLE);
   }, [update]);
 
-  return { snapshot, listening: wantListening, start, stop };
+  /** The reader withdrew consent: end the recording, keep following. */
+  const stopSharing = useCallback(() => {
+    recordRequestedRef.current = false;
+    const recorder = recorderRef.current;
+    recorderRef.current = null;
+    if (recorder) void recorder.stop("sharing-stopped");
+    update({ ...snapshotRef.current, recording: false });
+  }, [update]);
+
+  /** Add a page-level event (e.g. the page on screen) to the recording. */
+  const logEvent = useCallback((event: TraceEvent) => {
+    recorderRef.current?.log(event);
+  }, []);
+
+  return { snapshot, listening: wantListening, start, stop, stopSharing, logEvent };
 }

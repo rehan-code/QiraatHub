@@ -131,6 +131,13 @@ export interface SpeechSessionCallbacks {
    * once per underlying instance; treat as idempotent.
    */
   onCaptureStart?: () => void;
+  /**
+   * Lifecycle of the underlying recognizer instances, for session traces:
+   * "start" per (re)started instance, "end" when one finishes (detail says
+   * whether it heard anything), "error" with the browser's error code.
+   * Restart boundaries matter because recognizers replay text across them.
+   */
+  onDiagnostic?: (event: "start" | "end" | "error", detail?: string) => void;
 }
 
 export interface SpeechSession {
@@ -185,6 +192,7 @@ export function createSpeechSession(
     rec.maxAlternatives = 1;
     instanceFinal = "";
     gotResultsThisInstance = false;
+    cb.onDiagnostic?.("start");
 
     const captureStarted = () => {
       if (!active || recognition !== rec) return;
@@ -212,6 +220,7 @@ export function createSpeechSession(
 
     rec.onerror = (e) => {
       if (!active || recognition !== rec) return;
+      cb.onDiagnostic?.("error", e.error);
       switch (e.error) {
         case "not-allowed":
         case "service-not-allowed":
@@ -235,6 +244,7 @@ export function createSpeechSession(
 
     rec.onend = () => {
       if (!active || recognition !== rec) return;
+      cb.onDiagnostic?.("end", gotResultsThisInstance ? "results" : "silent");
       committedFinal += instanceFinal;
       instanceFinal = "";
       if (!gotResultsThisInstance) {
