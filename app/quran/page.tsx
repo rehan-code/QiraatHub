@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, useCallback, useMemo, useRef, memo } from "react";
+import { useEffect, useLayoutEffect, useState, useCallback, useMemo, useRef, memo } from "react";
 import "./styles.css";
 import { FaSpinner, FaSun, FaMoon, FaCog } from "react-icons/fa";
 import { Button } from "@/components/ui/button";
@@ -27,6 +27,7 @@ import {
   type FollowerSnapshot,
 } from "./recitation/useRecitationFollower";
 import { isRecordingAvailable } from "./recitation/sessionRecorder";
+import { FollowScroller, followScrollTarget } from "./recitation/followScroll";
 import {
   readRecordingConsent,
   writeRecordingConsent,
@@ -511,8 +512,10 @@ export default function QuranReader() {
 
   // Follow the reciter's page. displayPage turns on the page's second-last
   // word so the turn lands while they are finishing the page, not after.
+  // A layout effect, so the turn and its scroll (below) reach the screen in
+  // the same frame.
   const followTurnRef = useRef<number | null>(null);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (snapshot.phase !== "locked" || snapshot.displayPage === null) return;
     const next = snapshot.displayPage;
     if (pageNumberRef.current === next) return;
@@ -530,43 +533,50 @@ export default function QuranReader() {
     logEvent({ type: "view", page: pageNumber, by });
   }, [pageNumber, listening, logEvent]);
 
-  // Keep the recited word in view as it advances. Scrolls are instant:
-  // smooth animations get canceled/paused by per-word re-renders and
-  // background tabs, so they can silently never arrive. The delayed
-  // re-check corrects for layout shifts (font loading) right after a page
-  // change; both calls no-op while the word is already in the band.
-  useEffect(() => {
-    if (snapshot.phase !== "locked" || snapshot.wordId === null || loading) return;
-    const ensureVisible = () => {
-      const viewportH = Math.max(
-        window.innerHeight || 0,
-        document.documentElement.clientHeight || 0
-      );
-      if (viewportH === 0) return;
-      const el = document.querySelector(`[data-wid="${snapshot.wordId}"]`);
-      if (!el) {
-        // The page turned ahead of the recitation, so the recited word is
-        // still on the previous page: show the top of the new one, which is
-        // where the reader is about to continue.
-        const mushaf = document.getElementById("mushaf-display");
-        if (!mushaf) return;
-        const pageTop = mushaf.getBoundingClientRect().top;
-        if (pageTop < 0 || pageTop > viewportH / 2) {
-          mushaf.scrollIntoView({ behavior: "auto", block: "start" });
-        }
-        return;
-      }
-      const rect = el.getBoundingClientRect();
-      if (rect.top >= 100 && rect.bottom <= viewportH - 140) return;
-      el.scrollIntoView({ behavior: "auto", block: "center" });
+  const [followScroller] = useState(() => new FollowScroller());
+  useEffect(() => () => followScroller.cancel(), [followScroller]);
+  // Page the follow scroll last positioned for: a change means it turned.
+  const followScrollPageRef = useRef<number | null>(null);
+
+  // Keep the recited word in view as it advances, gliding so the reader
+  // keeps their place. When the page turns, the scroll lands in the same
+  // frame as the new page, already where tracking will hold it, so there is
+  // one move and no second correction once the reader reaches the page. The
+  // delayed re-check corrects for layout shifts (font loading) after a page
+  // change; every call no-ops while the word is already in the band.
+  useLayoutEffect(() => {
+    if (snapshot.phase !== "locked" || snapshot.wordId === null || loading) {
+      followScrollPageRef.current = null;
+      return;
+    }
+    const wordId = snapshot.wordId;
+    const target = () => {
+      const mushaf = document.getElementById("mushaf-display");
+      if (!mushaf) return null;
+      // The page turned ahead of the recitation, so the recited word is still
+      // on the previous page: aim for the first word of this one, which is
+      // where the reader is about to continue.
+      const word =
+        mushaf.querySelector(`[data-wid="${wordId}"]`) ?? mushaf.querySelector("[data-wid]");
+      return word ? followScrollTarget(word, mushaf) : null;
     };
-    const raf = requestAnimationFrame(ensureVisible);
-    const recheck = setTimeout(ensureVisible, 500);
-    return () => {
-      cancelAnimationFrame(raf);
-      clearTimeout(recheck);
-    };
-  }, [snapshot.wordId, snapshot.phase, loading, pageNumber]);
+
+    const prevPage = followScrollPageRef.current;
+    followScrollPageRef.current = pageNumber;
+    const turned = prevPage !== null && prevPage !== pageNumber;
+    // A glide aimed at the previous page means nothing on this one.
+    if (turned) followScroller.cancel();
+    const now = target();
+    if (now !== null) {
+      if (turned) followScroller.jumpTo(now);
+      else followScroller.glideTo(now);
+    }
+    const recheck = setTimeout(() => {
+      const later = target();
+      if (later !== null) followScroller.glideTo(later);
+    }, 500);
+    return () => clearTimeout(recheck);
+  }, [snapshot.wordId, snapshot.phase, loading, pageNumber, followScroller]);
 
   const handleNextPage = useCallback(() => {
     setPageNumber((prev) => Math.min(prev + 1, totalPages));
