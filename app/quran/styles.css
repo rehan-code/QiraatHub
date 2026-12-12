@@ -100,12 +100,16 @@
 }
   
 .surah-name {
+  /* Containing block for .surah-icon, which is laid over the header frame. */
+  position: relative;
   display: flex;
   justify-content: center;
   align-items: center;
   margin: 10px auto 0;
+  /* A margin, not padding: .surah-icon fills this box, so padding here would
+     pull the name off the frame's centre. */
   @media (max-width: 768px) {
-    padding-bottom: 20px;
+    margin-bottom: 20px;
   }
 }
   
@@ -140,7 +144,14 @@
   font-variant-ligatures: discretionary-ligatures;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+  /* Fill .surah-name and centre the name inside it. Leaving the offsets auto
+     hands the position to the browser's static-position rules, and Gecko then
+     pins the name to the right edge of this RTL row instead of centring it. */
   position: absolute;
+  inset: 0;
+  display: flex;
+  justify-content: center;
+  align-items: center;
   /* direction: ltr;
   top: calc(50% - min(46px, 7vw));
   left: calc(50% - 56px);
